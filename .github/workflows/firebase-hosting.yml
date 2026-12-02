@@ -1,4 +1,4 @@
-name: Web CI and Firebase Hosting
+name: Web CI and Azure Container Apps deploy
 on:
   push:
     branches: [main, develop, 'feature/**', 'release/**']
@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       deploy:
-        description: Deploy to the live Firebase Hosting site
+        description: Build and deploy the web container to Azure
         required: true
         type: boolean
         default: false
@@ -46,31 +46,44 @@ jobs:
           path: dist
           if-no-files-found: error
           retention-days: 7
-  deploy-firebase:
+  deploy-azure:
     needs: verify
-    if: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.ENABLE_FIREBASE_DEPLOY == 'true') || (github.event_name == 'workflow_dispatch' && inputs.deploy == true) }}
+    if: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.ENABLE_AZURE_CONTAINERAPP_DEPLOY == 'true') || (github.event_name == 'workflow_dispatch' && inputs.deploy == true) }}
     runs-on: ubuntu-latest
     environment: production
     steps:
-      - name: Checkout Firebase configuration
+      - name: Checkout
         uses: actions/checkout@v4
-      - name: Restore production bundle
-        uses: actions/download-artifact@v4
-        with:
-          name: web-dist
-          path: dist
-      - name: Check deployment configuration
+      - name: Validate deployment configuration
         shell: bash
         env:
-          FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
+          AZURE_CREDENTIALS: ${{ secrets.AZURE_CREDENTIALS }}
           VITE_API_URL: ${{ vars.VITE_API_URL }}
         run: |
-          test -n "$FIREBASE_SERVICE_ACCOUNT" || { echo 'Missing FIREBASE_SERVICE_ACCOUNT secret'; exit 1; }
+          test -n "$AZURE_CREDENTIALS" || { echo 'Missing AZURE_CREDENTIALS secret'; exit 1; }
           test -n "$VITE_API_URL" || { echo 'Missing VITE_API_URL repository variable'; exit 1; }
-      - name: Deploy to Firebase Hosting
-        uses: FirebaseExtended/action-hosting-deploy@v0.11.0
+      - name: Azure login
+        uses: azure/login@v2
         with:
-          firebaseServiceAccount: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
-          projectId: grotixweb
-          channelId: live
-          entryPoint: .
+          creds: ${{ secrets.AZURE_CREDENTIALS }}
+      - name: Build and push web image to existing ACR
+        env:
+          REGISTRY: grotixacr2026.azurecr.io
+          IMAGE: grotix-web
+          TAG: ${{ github.sha }}
+          VITE_API_URL: ${{ vars.VITE_API_URL }}
+        run: |
+          az acr login --name grotixacr2026
+          docker build --build-arg VITE_API_URL="$VITE_API_URL" -t "$REGISTRY/$IMAGE:$TAG" .
+          docker push "$REGISTRY/$IMAGE:$TAG"
+      - name: Update existing Azure Container App
+        env:
+          IMAGE: grotixacr2026.azurecr.io/grotix-web:${{ github.sha }}
+        run: |
+          az containerapp update \
+            --name grotix-web \
+            --resource-group rg-grotix-deploy \
+            --image "$IMAGE"
+      - name: Azure logout
+        if: always()
+        run: az logout
